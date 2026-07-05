@@ -1,0 +1,243 @@
+// Package vpnx.v1 defines the control-plane (coordination) API for the
+// vpnx mesh network foundation.
+//
+// The coordination service is the "brain" of the mesh: agents (nodes) running
+// on user devices talk to it over ConnectRPC to (a) join a network, and (b)
+// continuously receive a "network map" describing which peers they may reach
+// and how. The service never touches WireGuard itself — it only computes and
+// distributes the map. Bringing tunnels up from that map is the agent's job
+// (that lives in a separate agent/data-plane milestone).
+//
+// ─────────────────────────────────────────────────────────────────────────
+//  End-to-end coordination flow (control-plane MVP)
+// ─────────────────────────────────────────────────────────────────────────
+//
+//   Node A (agent)                Control plane                 Node B (agent)
+//        │                             │                             │
+//        │  RegisterNode(machineKey,   │                             │
+//        │   nodeKey, authKey, tags)   │                             │
+//        │────────────────────────────>│                             │
+//        │   node_id, session_token,   │                             │
+//        │<─── assigned_ips, network ──│                             │
+//        │                             │                             │
+//        │  StreamNetworkMap()  (open, long-lived, server-streaming) │
+//        │════════════════════════════>│<═══ StreamNetworkMap() ═════│
+//        │<═══ NetworkMap (peers:[B]) ═│═══ NetworkMap (peers:[A]) ══>│
+//        │                             │                             │
+//        │  UpdateEndpoints([...])      │                             │
+//        │────────────────────────────>│                             │
+//        │                             │── push updated NetworkMap ─>│
+//        │                             │   (B now sees A's endpoint) │
+//        │                             │                             │
+//
+// The double lines (═) are the persistent server-stream; the single lines (─)
+// are unary calls. Every call except RegisterNode is authenticated by a bearer
+// session_token carried in the request header and checked by a server
+// interceptor (see server/interceptor.go).
+
+syntax = "proto3";
+
+package vpnx.v1;
+
+// CoordinationService is the control-plane API implemented by the server and
+// consumed by agents.
+service CoordinationService {
+  // RegisterNode enrolls a device into a network. It is the ONLY unauthenticated
+  // RPC: instead of a session token it carries a join credential (auth_key). On
+  // success it returns a session_token used to authenticate all later calls.
+  rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+
+  // StreamNetworkMap opens a long-lived server stream. The server immediately
+  // sends the caller's current network map, then pushes a fresh map every time
+  // anything relevant changes (a peer joins/leaves, an endpoint or key changes,
+  // policy changes). The lifetime of this stream also defines the node's
+  // liveness: while it is open, the node is considered online (there is no
+  // separate heartbeat RPC by design).
+  rpc StreamNetworkMap(StreamNetworkMapRequest) returns (stream NetworkMapResponse);
+
+  // UpdateEndpoints lets a node report the socket addresses at which its peers
+  // can reach it. Reporting new endpoints triggers a map push to the peers that
+  // are allowed to see this node. Without NAT traversal yet, these are simply
+  // directly-reachable addr:port pairs.
+  rpc UpdateEndpoints(UpdateEndpointsRequest) returns (UpdateEndpointsResponse);
+
+  // Logout invalidates the node's session token and releases its allocated IPs.
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+}
+
+// ── RegisterNode ───────────────────────────────────────────────────────────
+
+message RegisterNodeRequest {
+  // machine_key is the node's STABLE identity: an Ed25519 public key (32 bytes),
+  // generated on the device and never rotated. The private half never leaves
+  // the node.
+  bytes machine_key = 1;
+
+  // node_key is the WireGuard public key: a Curve25519 public key (32 bytes).
+  // It is rotatable (a fresh WireGuard keypair can be issued without changing
+  // the node's identity). Only the public half is ever sent.
+  bytes node_key = 2;
+
+  // disco_key is RESERVED for NAT traversal (a later milestone). It may be empty
+  // for now; we carry it in the schema so introducing NAT traversal later does
+  // not require a breaking protocol change.
+  bytes disco_key = 3;
+
+  // Human-facing metadata about the device.
+  string hostname = 4;
+  string os = 5;
+
+  // requested_tags are categorization labels the node asks for, e.g.
+  // "tag:server". For now they are stored but not enforced; the policy engine
+  // will later use them for ACLs. Governance (who may claim which tag) is a
+  // policy concern handled by that later work.
+  repeated string requested_tags = 6;
+
+  // auth_key is the join credential validated by the Authenticator. For now the
+  // default authenticator accepts a single pre-configured dev key.
+  string auth_key = 7;
+
+  // endpoints are socket addresses (host:port) at which this node believes it
+  // is reachable at registration time. Optional; may also be sent later via
+  // UpdateEndpoints.
+  repeated string endpoints = 8;
+
+  // advertised_routes are CIDR prefixes this node offers to route on behalf of
+  // (a "subnet router" — e.g. a Kubernetes Service/Pod CIDR). They are recorded
+  // but NOT distributed to peers until an operator approves them, so a node
+  // cannot hijack traffic by advertising arbitrary ranges.
+  repeated string advertised_routes = 9;
+
+  // dns_aliases are extra DNS names this node requests, beyond <hostname>.<base>.
+  repeated string dns_aliases = 10;
+}
+
+message RegisterNodeResponse {
+  RegistrationStatus status = 1;
+
+  // node_id is the server-assigned identifier for this node within its network.
+  string node_id = 2;
+
+  // session_token authenticates every subsequent RPC (carried in the request
+  // header). Empty when status == NEEDS_APPROVAL.
+  string session_token = 3;
+
+  // assigned_ips are the mesh addresses allocated to this node (e.g.
+  // "100.64.0.5"). Empty when status == NEEDS_APPROVAL.
+  repeated string assigned_ips = 4;
+
+  // network describes the network the node joined.
+  NetworkInfo network = 5;
+
+  // auth_url, when set alongside status NEEDS_APPROVAL, is a URL the user must
+  // open to authenticate this device (e.g. an OIDC login page). It is empty for
+  // plain admin-approval flows, where an operator approves the device instead.
+  string auth_url = 6;
+}
+
+enum RegistrationStatus {
+  REGISTRATION_STATUS_UNSPECIFIED = 0;
+  // REGISTERED: the node is active immediately and received a session token.
+  REGISTRATION_STATUS_REGISTERED = 1;
+  // NEEDS_APPROVAL: registration was accepted but an operator must approve the
+  // node before it becomes active. Reserved for a future auth milestone; the
+  // default authenticator never returns this.
+  REGISTRATION_STATUS_NEEDS_APPROVAL = 2;
+}
+
+message NetworkInfo {
+  string network_id = 1;
+  string name = 2;
+}
+
+// ── StreamNetworkMap ─────────────────────────────────────────────────────────
+
+message StreamNetworkMapRequest {
+  // The session token travels in the header (validated by the interceptor), not
+  // in the body. The node may include its currently-known endpoints here so the
+  // very first pushed map already carries them.
+  repeated string endpoints = 1;
+}
+
+message NetworkMapResponse {
+  // self is this node's own view of itself (id, key, assigned IPs, tags).
+  NodeInfo self = 1;
+
+  // peers is the set of other nodes this node is allowed to reach, already
+  // filtered by the policy engine. With the default allow-all policy this is
+  // every other node in the same network.
+  repeated Peer peers = 2;
+
+  // network_config carries network-wide settings (DNS base, etc.). Mostly a
+  // placeholder for future features (MagicDNS).
+  NetworkConfig network_config = 3;
+
+  // version is a monotonically increasing map revision. Clients can use it to
+  // detect and order updates and to ignore stale maps.
+  uint64 version = 4;
+}
+
+message NodeInfo {
+  string node_id = 1;
+  bytes node_key = 2;         // WireGuard public key
+  repeated string ips = 3;    // this node's assigned mesh addresses
+  repeated string tags = 4;
+  string hostname = 5;
+  repeated string dns_aliases = 6; // extra DNS names for this node
+}
+
+message Peer {
+  string node_id = 1;
+  bytes node_key = 2;              // WireGuard public key used to configure the tunnel
+  repeated string allowed_ips = 3; // CIDR prefixes routed to this peer, e.g. "100.64.0.6/32"
+  repeated string endpoints = 4;   // candidate socket addresses to reach the peer
+  repeated string tags = 5;
+  string hostname = 6;
+  // ips are the peer's own mesh addresses (its A/AAAA records), distinct from
+  // allowed_ips which may also include advertised subnet routes.
+  repeated string ips = 7;
+  // dns_aliases are extra DNS names for this peer, beyond <hostname>.<base>.
+  repeated string dns_aliases = 8;
+}
+
+message NetworkConfig {
+  string network_id = 1;
+  // dns_name_base is the base domain MagicDNS names hang off of, e.g.
+  // "vpnx.internal" (node "laptop" resolves as "laptop.vpnx.internal").
+  string dns_name_base = 2;
+
+  // magic_dns enables resolving mesh node names to their addresses.
+  bool magic_dns = 3;
+  // nameservers are the global upstream resolvers for non-mesh queries.
+  repeated string nameservers = 4;
+  // search_domains are appended to unqualified names (e.g. "laptop").
+  repeated string search_domains = 5;
+  // routes are split-DNS rules: a domain suffix resolved via specific
+  // nameservers (e.g. resolve "*.corp.example" through an internal resolver
+  // reachable over the mesh).
+  repeated DNSRoute routes = 6;
+
+  // stun_servers are host:port STUN servers nodes query to discover their
+  // NAT-reflexive (public) endpoint for direct connectivity behind NAT.
+  repeated string stun_servers = 7;
+}
+
+// DNSRoute is one split-DNS rule: a domain suffix and the nameservers to use.
+message DNSRoute {
+  string domain = 1;
+  repeated string nameservers = 2;
+}
+
+// ── UpdateEndpoints ──────────────────────────────────────────────────────────
+
+message UpdateEndpointsRequest {
+  repeated string endpoints = 1;
+}
+
+message UpdateEndpointsResponse {}
+
+// ── Logout ───────────────────────────────────────────────────────────────────
+
+message LogoutRequest {}
+
+message LogoutResponse {}

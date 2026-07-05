@@ -1,0 +1,134 @@
+// AdminService is the operator-facing management API: list and approve devices,
+// approve advertised subnet routes, and manage pre-auth keys. It is separate
+// from the node-facing CoordinationService and is protected by an admin token
+// (bearer) — see the server's admin interceptor.
+//
+// Timestamps are Unix seconds to keep the schema dependency-free.
+
+syntax = "proto3";
+
+package vpnx.v1;
+
+service AdminService {
+  // Networks (tenants).
+  rpc CreateNetwork(CreateNetworkRequest) returns (CreateNetworkResponse);
+  rpc ListNetworks(ListNetworksRequest) returns (ListNetworksResponse);
+  rpc UpdateNetwork(UpdateNetworkRequest) returns (UpdateNetworkResponse);
+  rpc DeleteNetwork(DeleteNetworkRequest) returns (DeleteNetworkResponse);
+
+  // Devices.
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc ApproveNode(ApproveNodeRequest) returns (ApproveNodeResponse);
+  rpc DeleteNode(DeleteNodeRequest) returns (DeleteNodeResponse);
+  rpc ApproveRoutes(ApproveRoutesRequest) returns (ApproveRoutesResponse);
+
+  // Pre-auth keys.
+  rpc CreatePreAuthKey(CreatePreAuthKeyRequest) returns (CreatePreAuthKeyResponse);
+  rpc ListPreAuthKeys(ListPreAuthKeysRequest) returns (ListPreAuthKeysResponse);
+  rpc RevokePreAuthKey(RevokePreAuthKeyRequest) returns (RevokePreAuthKeyResponse);
+}
+
+// AdminNetwork is a tenant network as seen/edited by an operator.
+message AdminNetwork {
+  string id = 1;
+  string name = 2;
+  string dns_name_base = 3;
+  bool magic_dns = 4;
+  repeated string nameservers = 5;    // DNS upstreams
+  repeated string search_domains = 6;
+  repeated string stun_servers = 7;
+  int64 created_at = 8; // unix seconds (output only)
+}
+
+message CreateNetworkRequest { AdminNetwork network = 1; }
+message CreateNetworkResponse { AdminNetwork network = 1; }
+
+message ListNetworksRequest {}
+message ListNetworksResponse { repeated AdminNetwork networks = 1; }
+
+message UpdateNetworkRequest { AdminNetwork network = 1; }
+message UpdateNetworkResponse { AdminNetwork network = 1; }
+
+message DeleteNetworkRequest { string network_id = 1; }
+message DeleteNetworkResponse {}
+
+// AdminNode is a node as seen by an operator.
+message AdminNode {
+  string node_id = 1;
+  string user_id = 2;
+  string hostname = 3;
+  string os = 4;
+  bool approved = 5;
+  repeated string tags = 6;
+  repeated string ips = 7;
+  repeated string endpoints = 8;
+  repeated string advertised_routes = 9;
+  repeated string approved_routes = 10;
+  int64 created_at = 11; // unix seconds
+  int64 last_seen = 12;  // unix seconds
+}
+
+message ListNodesRequest {
+  string network_id = 1;
+  // pending_only, when true, returns only devices awaiting approval.
+  bool pending_only = 2;
+}
+message ListNodesResponse {
+  repeated AdminNode nodes = 1;
+}
+
+message ApproveNodeRequest {
+  string network_id = 1;
+  string node_id = 2;
+}
+message ApproveNodeResponse {}
+
+message DeleteNodeRequest {
+  string network_id = 1;
+  string node_id = 2;
+}
+message DeleteNodeResponse {}
+
+message ApproveRoutesRequest {
+  string network_id = 1;
+  string node_id = 2;
+  // routes are the CIDRs to approve; they must be advertised by the node. An
+  // empty list revokes all route approvals.
+  repeated string routes = 3;
+}
+message ApproveRoutesResponse {}
+
+// AdminPreAuthKey is a pre-auth key as seen by an operator (value included).
+message AdminPreAuthKey {
+  string value = 1;
+  string network_id = 2;
+  string user_id = 3;
+  bool reusable = 4;
+  bool requires_approval = 5;
+  int32 uses = 6;
+  repeated string tags = 7;
+  int64 expires_at = 8; // unix seconds; 0 = never
+  bool revoked = 9;
+}
+
+message CreatePreAuthKeyRequest {
+  string network_id = 1;
+  string user_id = 2;
+  bool reusable = 3;
+  bool requires_approval = 4;
+  int64 ttl_seconds = 5; // 0 = never expires
+  repeated string tags = 6;
+}
+message CreatePreAuthKeyResponse {
+  AdminPreAuthKey key = 1;
+}
+
+message ListPreAuthKeysRequest {}
+message ListPreAuthKeysResponse {
+  repeated AdminPreAuthKey keys = 1;
+}
+
+message RevokePreAuthKeyRequest {
+  string value = 1;
+}
+message RevokePreAuthKeyResponse {}

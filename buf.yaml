@@ -1,0 +1,23 @@
+# buf.yaml — buf module configuration (schema v2).
+#
+# This declares where our .proto sources live and how they are linted/checked
+# for breaking changes. We intentionally do NOT depend on any remote BSR module
+# here (e.g. protovalidate): this keeps codegen fully self-contained and offline,
+# and performs request validation in Go at the API boundary instead. If we later
+# adopt protovalidate, add it under `deps:` and run `buf dep update`.
+version: v2
+
+modules:
+  - path: proto
+
+lint:
+  use:
+    - STANDARD
+  # RPC responses in this API are sometimes intentionally empty (e.g. Logout),
+  # so we relax the rule that forces a dedicated, non-empty response type.
+  except:
+    - RPC_RESPONSE_STANDARD_NAME
+
+breaking:
+  use:
+    - FILE

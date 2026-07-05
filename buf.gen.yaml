@@ -1,0 +1,29 @@
+# buf.gen.yaml — code generation config (schema v2).
+#
+# We generate two things from every .proto file:
+#   1. protoc-gen-go          -> the plain Go message structs (*.pb.go)
+#   2. protoc-gen-connect-go  -> the ConnectRPC client/handler glue (*.connect.go)
+#
+# "managed mode" lets buf inject the Go import path for us instead of hardcoding
+# a `go_package` option in every .proto. With the prefix below, a file declared
+# as `package vpnx.v1` generates into:
+#     github.com/bernardoforcillo/vpnx/gen/vpnx/v1
+version: v2
+
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/bernardoforcillo/vpnx/gen
+
+plugins:
+  # Standard protobuf Go structs. paths=source_relative keeps the generated
+  # directory layout mirroring the proto layout (gen/vpnx/v1/...).
+  - local: protoc-gen-go
+    out: gen
+    opt: paths=source_relative
+
+  # ConnectRPC handlers + clients (connectrpc.com/connect).
+  - local: protoc-gen-connect-go
+    out: gen
+    opt: paths=source_relative
